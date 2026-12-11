@@ -1307,9 +1307,9 @@ with gr.Blocks(title="Personalized Adaptive Teaching Agent (V3)") as demo:
 
     def handle_topic_dropdown_input(student_id: str, dropdown_val: str):
         if not student_id or dropdown_val == CUSTOM_TOPIC_OPTION:
-            return gr.update(), gr.update(), gr.update()
+            return gr.update(), gr.update(), gr.update(), gr.update()
         s = update_student_fields(student_id, active_topic=dropdown_val)
-        return render_student_banner(student_id), _format_roadmap_markdown(dropdown_val, s), dropdown_val
+        return render_student_banner(student_id), _format_roadmap_markdown(dropdown_val, s), dropdown_val, ""
 
     def handle_custom_topic_typing(query: str, student_id: str | None):
         extra = []
@@ -1319,7 +1319,8 @@ with gr.Blocks(title="Personalized Adaptive Teaching Agent (V3)") as demo:
             except KeyError:
                 extra = []
         matches = suggest_topics(query, extra_topics=extra, limit=8)
-        return gr.update(choices=matches, value=None)
+        dropdown_upd = gr.update(value=CUSTOM_TOPIC_OPTION) if (query and query.strip()) else gr.update()
+        return gr.update(choices=matches, value=None), dropdown_upd
 
     def handle_suggestion_pick(picked: str | None):
         if not picked:
@@ -1839,12 +1840,12 @@ with gr.Blocks(title="Personalized Adaptive Teaching Agent (V3)") as demo:
     topic_dropdown.input(
         fn=handle_topic_dropdown_input,
         inputs=[student_selector, topic_dropdown],
-        outputs=[student_banner_html, roadmap_md, assess_topic],
+        outputs=[student_banner_html, roadmap_md, assess_topic, custom_topic_input],
     )
     custom_topic_input.input(
         fn=handle_custom_topic_typing,
         inputs=[custom_topic_input, student_selector],
-        outputs=[topic_suggestions_radio],
+        outputs=[topic_suggestions_radio, topic_dropdown],
     )
     topic_suggestions_radio.input(
         fn=handle_suggestion_pick,

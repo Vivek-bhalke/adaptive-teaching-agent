@@ -502,6 +502,13 @@ def custom_topic_node(state: OrchestrationState) -> dict[str, Any]:
         limit=5,
     )
 
+    cleaned_gaps = [
+        g for g in student.get("identified_gaps", [])
+        if not str(g).startswith("Baseline assessment pending for ")
+    ]
+    if not cleaned_gaps:
+        cleaned_gaps = [f"Baseline assessment pending for {norm_topic}"]
+
     rag_badge = (
         f"Grounded in {len(rag_result['chunks'])} Curriculum RAG document(s)."
         if rag_result.get("rag_available")
@@ -521,6 +528,7 @@ def custom_topic_node(state: OrchestrationState) -> dict[str, Any]:
         topic_roadmaps=roadmaps,
         topic_mastery=topic_mastery,
         overall_mastery=new_overall,
+        identified_gaps=cleaned_gaps,
         recommendations=recs,
         chat_history=chat_history[-30:],
     )
