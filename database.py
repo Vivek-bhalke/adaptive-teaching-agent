@@ -1,11 +1,18 @@
 """
-SQLite Persistence Layer for the Adaptive Teaching Agent.
-Manages isolated student profiles, SMART goals, personalized learning plans,
-assessments, learning-focused progress records, and HITL teacher review items.
+SQLite Persistence Layer for the Personalized Adaptive Teaching Agent.
+Manages:
+- Multi-student registration, secure PBKDF2 password authentication, and Teacher/Admin accounts
+- Preserved demo personas (Aarav Sharma, Maya Lin, Rohan Verma) + newly registered students
+- Isolated per-student chat history, custom topics, topic roadmaps, SMART goals,
+  personalized learning plans, assessments, recommendations, and HITL review items.
 """
 
+import hashlib
+import hmac
 import json
 import os
+import re
+import secrets
 import sqlite3
 from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
@@ -33,8 +40,35 @@ def get_conn():
         conn.close()
 
 
+def hash_password(password: str, salt: str | None = None) -> str:
+    """Hash a password using PBKDF2-HMAC-SHA256 with a random per-user salt."""
+    if not password:
+        raise ValueError("Password cannot be empty.")
+    salt_hex = salt or secrets.token_hex(16)
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt_hex.encode("utf-8"), 120_000).hex()
+    return f"{salt_hex}${digest}"
+
+
+def verify_password(password: str, stored_hash: str) -> bool:
+    if not password or "$" not in (stored_hash or ""):
+        return False
+    salt_hex, expected_digest = stored_hash.split("$", 1)
+    candidate = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt_hex.encode("utf-8"), 120_000).hex()
+    return hmac.compare_digest(candidate, expected_digest)
+
+
+def _generate_unique_student_id(conn: sqlite3.Connection, name: str) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")[:14] or "learner"
+    for _ in range(20):
+        candidate = f"stu-{slug}-{secrets.token_hex(2)}"
+        exists = conn.execute("SELECT 1 FROM students WHERE id = ?", (candidate,)).fetchone()
+        if not exists:
+            return candidate
+    return f"stu-{secrets.token_hex(4)}"
+
+
 def init_db(seed: bool = True) -> None:
-    """Create tables if they do not exist and optionally seed the 3 student personas."""
+    """Create tables if needed, migrate columns on existing DBs, and seed defaults."""
     with get_conn() as conn:
         cur = conn.cursor()
 
@@ -42,6 +76,9 @@ def init_db(seed: bool = True) -> None:
             CREATE TABLE IF NOT EXISTS students (
                 id TEXT PRIMARY KEY,
                 name TEXT NOT NULL,
+                email TEXT UNIQUE,
+                password_hash TEXT NOT NULL DEFAULT '',
+                role TEXT NOT NULL DEFAULT 'student',
                 proficiency TEXT NOT NULL,
                 strengths TEXT NOT NULL,
                 weaknesses TEXT NOT NULL,
@@ -53,9 +90,29 @@ def init_db(seed: bool = True) -> None:
                 chat_history TEXT NOT NULL,
                 recent_feedback TEXT NOT NULL,
                 active_topic TEXT NOT NULL,
+                custom_topics TEXT NOT NULL DEFAULT '[]',
+                topic_roadmaps TEXT NOT NULL DEFAULT '{}',
+                recommendations TEXT NOT NULL DEFAULT '[]',
                 updated_at TEXT NOT NULL
             )
         """)
+
+        # Migrate older databases safely without losing existing student rows
+        existing_cols = {
+            r["name"] for r in cur.execute("PRAGMA table_info(students)").fetchall()
+        }
+        migrations = [
+            ("email", "ALTER TABLE students ADD COLUMN email TEXT"),
+            ("password_hash", "ALTER TABLE students ADD COLUMN password_hash TEXT NOT NULL DEFAULT ''"),
+            ("role", "ALTER TABLE students ADD COLUMN role TEXT NOT NULL DEFAULT 'student'"),
+            ("custom_topics", "ALTER TABLE students ADD COLUMN custom_topics TEXT NOT NULL DEFAULT '[]'"),
+            ("topic_roadmaps", "ALTER TABLE students ADD COLUMN topic_roadmaps TEXT NOT NULL DEFAULT '{}'"),
+            ("recommendations", "ALTER TABLE students ADD COLUMN recommendations TEXT NOT NULL DEFAULT '[]'"),
+        ]
+        for col_name, ddl in migrations:
+            if col_name not in existing_cols:
+                cur.execute(ddl)
+        cur.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_students_email ON students(email) WHERE email IS NOT NULL")
 
         cur.execute("""
             CREATE TABLE IF NOT EXISTS smart_goals (
@@ -134,22 +191,28 @@ def _future_date(days: int) -> str:
 
 
 def seed_default_students() -> None:
-    """Seed three distinct student personas if they are not already present."""
+    """Seed the 3 preserved demo student personas + Teacher/Admin account if missing."""
     now = datetime.now(timezone.utc).isoformat()
+    demo_pw = os.getenv("DEMO_STUDENT_PASSWORD", "demo123")
+    teacher_pw = os.getenv("TEACHER_ADMIN_PASSWORD", "teacher123")
+
     personas = [
         {
             "id": "aarav",
             "name": "Aarav Sharma",
+            "email": "aarav@demo.edu",
+            "password": demo_pw,
+            "role": "student",
             "proficiency": "Beginner",
             "strengths": [
                 "Visual pattern recognition",
                 "Asks thoughtful clarifying questions",
-                "Strong everyday intuition"
+                "Strong everyday intuition",
             ],
             "weaknesses": [
                 "Call stack mental model",
                 "Base-case termination conditions",
-                "Translating ideas into formal syntax"
+                "Translating ideas into formal syntax",
             ],
             "teaching_preference": "Diagram / Visual",
             "available_hours_per_week": 6.0,
@@ -158,11 +221,11 @@ def seed_default_students() -> None:
                 "Recursion in Programming": 30,
                 "Newton's Third Law of Motion": 35,
                 "Photosynthesis & Cellular Respiration": 40,
-                "Supply and Demand in Economics": 25
+                "Supply and Demand in Economics": 25,
             },
             "identified_gaps": [
                 "Base-case termination prevents infinite call stack growth",
-                "How recursive stack frames unwind after hitting the base case"
+                "How recursive stack frames unwind after hitting the base case",
             ],
             "chat_history": [],
             "recent_feedback": [
@@ -170,10 +233,13 @@ def seed_default_students() -> None:
                     "timestamp": now,
                     "focus": "Baseline Understanding",
                     "trend": "Starting",
-                    "summary": "Aarav connects well with visual flows; focusing first on how recursive calls stack and unwind."
+                    "summary": "Aarav connects well with visual flows; focusing first on how recursive calls stack and unwind.",
                 }
             ],
             "active_topic": "Recursion in Programming",
+            "recommendations": [
+                "Start with visual call-stack diagrams on base-case termination before tracing multi-branch recursion."
+            ],
             "goal": {
                 "subject": "Computer Science",
                 "topic": "Recursion in Programming",
@@ -182,21 +248,24 @@ def seed_default_students() -> None:
                 "target_mastery_pct": 80,
                 "achievable_scope": "6 hrs/week focused on foundational tracing and base-case drills.",
                 "relevant_context": "Prepares for foundational data structures (trees & divide-and-conquer).",
-                "target_date": _future_date(14)
-            }
+                "target_date": _future_date(14),
+            },
         },
         {
             "id": "maya",
             "name": "Maya Lin",
+            "email": "maya@demo.edu",
+            "password": demo_pw,
+            "role": "student",
             "proficiency": "Intermediate",
             "strengths": [
                 "Comfortable with iterative loops and algebra",
                 "Fast conceptual synthesis",
-                "Good real-world reasoning"
+                "Good real-world reasoning",
             ],
             "weaknesses": [
                 "Distinguishing action-reaction force pairs acting on separate bodies",
-                "Evaluating recursive time complexity"
+                "Evaluating recursive time complexity",
             ],
             "teaching_preference": "Analogy",
             "available_hours_per_week": 8.0,
@@ -205,10 +274,10 @@ def seed_default_students() -> None:
                 "Recursion in Programming": 60,
                 "Newton's Third Law of Motion": 50,
                 "Photosynthesis & Cellular Respiration": 65,
-                "Supply and Demand in Economics": 55
+                "Supply and Demand in Economics": 55,
             },
             "identified_gaps": [
-                "Why equal and opposite forces do not cancel out when acting on different objects"
+                "Why equal and opposite forces do not cancel out when acting on different objects",
             ],
             "chat_history": [],
             "recent_feedback": [
@@ -216,10 +285,13 @@ def seed_default_students() -> None:
                     "timestamp": now,
                     "focus": "Conceptual Transfer",
                     "trend": "Improving",
-                    "summary": "Maya grasps formulas quickly; strengthening intuitive models for multi-body force interactions."
+                    "summary": "Maya grasps formulas quickly; strengthening intuitive models for multi-body force interactions.",
                 }
             ],
             "active_topic": "Newton's Third Law of Motion",
+            "recommendations": [
+                "Practice drawing separate free-body diagrams for each object in an interaction pair."
+            ],
             "goal": {
                 "subject": "Physics",
                 "topic": "Newton's Third Law of Motion",
@@ -228,21 +300,24 @@ def seed_default_students() -> None:
                 "target_mastery_pct": 85,
                 "achievable_scope": "8 hrs/week combining analogy walkthroughs and free-body reasoning.",
                 "relevant_context": "Core foundation for momentum conservation and dynamics.",
-                "target_date": _future_date(21)
-            }
+                "target_date": _future_date(21),
+            },
         },
         {
             "id": "rohan",
             "name": "Rohan Verma",
+            "email": "rohan@demo.edu",
+            "password": demo_pw,
+            "role": "student",
             "proficiency": "Advanced",
             "strengths": [
                 "Strong algorithmic rigor",
                 "Rapid problem decomposition",
-                "Quantitative modeling"
+                "Quantitative modeling",
             ],
             "weaknesses": [
                 "Supply-shock equilibrium dynamics under inelastic demand",
-                "Linking macroeconomic shifts to price elasticity"
+                "Linking macroeconomic shifts to price elasticity",
             ],
             "teaching_preference": "Practice-First",
             "available_hours_per_week": 10.0,
@@ -251,10 +326,10 @@ def seed_default_students() -> None:
                 "Recursion in Programming": 88,
                 "Newton's Third Law of Motion": 80,
                 "Photosynthesis & Cellular Respiration": 70,
-                "Supply and Demand in Economics": 52
+                "Supply and Demand in Economics": 52,
             },
             "identified_gaps": [
-                "Distinguishing movement along a curve vs. shift of the supply curve"
+                "Distinguishing movement along a curve vs. shift of the supply curve",
             ],
             "chat_history": [],
             "recent_feedback": [
@@ -262,10 +337,13 @@ def seed_default_students() -> None:
                     "timestamp": now,
                     "focus": "Applied Mastery",
                     "trend": "Steady",
-                    "summary": "Rohan thrives on practice-first problems; targeting supply-shock curve shifts with applied market cases."
+                    "summary": "Rohan thrives on practice-first problems; targeting supply-shock curve shifts with applied market cases.",
                 }
             ],
             "active_topic": "Supply and Demand in Economics",
+            "recommendations": [
+                "Tackle applied supply-shock scenarios comparing elastic vs. inelastic demand responses."
+            ],
             "goal": {
                 "subject": "Economics",
                 "topic": "Supply and Demand in Economics",
@@ -274,28 +352,52 @@ def seed_default_students() -> None:
                 "target_mastery_pct": 90,
                 "achievable_scope": "10 hrs/week solving applied equilibrium shifts and elasticity scenarios.",
                 "relevant_context": "Prepares for quantitative microeconomics & pricing strategy.",
-                "target_date": _future_date(10)
-            }
-        }
+                "target_date": _future_date(10),
+            },
+        },
+        {
+            "id": "teacher",
+            "name": "Prof. Ananya Rao",
+            "email": "teacher@demo.edu",
+            "password": teacher_pw,
+            "role": "teacher",
+            "proficiency": "Advanced",
+            "strengths": ["Curriculum design", "Diagnostic intervention"],
+            "weaknesses": [],
+            "teaching_preference": "Crisp Bullets",
+            "available_hours_per_week": 20.0,
+            "overall_mastery": 100,
+            "topic_mastery": {},
+            "identified_gaps": [],
+            "chat_history": [],
+            "recent_feedback": [],
+            "active_topic": "Recursion in Programming",
+            "recommendations": [],
+            "goal": None,
+        },
     ]
 
     with get_conn() as conn:
         cur = conn.cursor()
         for p in personas:
-            cur.execute("SELECT id FROM students WHERE id = ?", (p["id"],))
-            if cur.fetchone() is None:
+            row = cur.execute("SELECT id, email, password_hash FROM students WHERE id = ?", (p["id"],)).fetchone()
+            if row is None:
                 cur.execute(
                     """
                     INSERT INTO students (
-                        id, name, proficiency, strengths, weaknesses,
+                        id, name, email, password_hash, role, proficiency, strengths, weaknesses,
                         teaching_preference, available_hours_per_week,
                         overall_mastery, topic_mastery, identified_gaps,
-                        chat_history, recent_feedback, active_topic, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        chat_history, recent_feedback, active_topic,
+                        custom_topics, topic_roadmaps, recommendations, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         p["id"],
                         p["name"],
+                        p["email"],
+                        hash_password(p["password"]),
+                        p["role"],
                         p["proficiency"],
                         json.dumps(p["strengths"]),
                         json.dumps(p["weaknesses"]),
@@ -307,42 +409,55 @@ def seed_default_students() -> None:
                         json.dumps(p["chat_history"]),
                         json.dumps(p["recent_feedback"]),
                         p["active_topic"],
+                        json.dumps([]),
+                        json.dumps({}),
+                        json.dumps(p["recommendations"]),
                         now,
                     ),
                 )
 
                 g = p["goal"]
-                cur.execute(
-                    """
-                    INSERT INTO smart_goals (
-                        student_id, subject, topic, specific_objective,
-                        measurable_metric, target_mastery_pct, achievable_scope,
-                        relevant_context, target_date, available_hours_per_week,
-                        status, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        p["id"],
-                        g["subject"],
-                        g["topic"],
-                        g["specific_objective"],
-                        g["measurable_metric"],
-                        g["target_mastery_pct"],
-                        g["achievable_scope"],
-                        g["relevant_context"],
-                        g["target_date"],
-                        p["available_hours_per_week"],
-                        "ACTIVE",
-                        now,
-                        now,
-                    ),
-                )
+                if g:
+                    cur.execute(
+                        """
+                        INSERT INTO smart_goals (
+                            student_id, subject, topic, specific_objective,
+                            measurable_metric, target_mastery_pct, achievable_scope,
+                            relevant_context, target_date, available_hours_per_week,
+                            status, created_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            p["id"],
+                            g["subject"],
+                            g["topic"],
+                            g["specific_objective"],
+                            g["measurable_metric"],
+                            g["target_mastery_pct"],
+                            g["achievable_scope"],
+                            g["relevant_context"],
+                            g["target_date"],
+                            p["available_hours_per_week"],
+                            "ACTIVE",
+                            now,
+                            now,
+                        ),
+                    )
+            else:
+                # Backfill email/password/role for migrated pre-existing demo rows
+                if not row["email"] or not row["password_hash"]:
+                    cur.execute(
+                        "UPDATE students SET email = ?, password_hash = ?, role = ? WHERE id = ?",
+                        (p["email"], hash_password(p["password"]), p["role"], p["id"]),
+                    )
 
 
 def _deserialize_student(row: sqlite3.Row) -> dict[str, Any]:
     return {
         "id": row["id"],
         "name": row["name"],
+        "email": row["email"] or "",
+        "role": row["role"] or "student",
         "proficiency": row["proficiency"],
         "strengths": json.loads(row["strengths"]),
         "weaknesses": json.loads(row["weaknesses"]),
@@ -354,13 +469,148 @@ def _deserialize_student(row: sqlite3.Row) -> dict[str, Any]:
         "chat_history": json.loads(row["chat_history"]),
         "recent_feedback": json.loads(row["recent_feedback"]),
         "active_topic": row["active_topic"],
+        "custom_topics": json.loads(row["custom_topics"] or "[]"),
+        "topic_roadmaps": json.loads(row["topic_roadmaps"] or "{}"),
+        "recommendations": json.loads(row["recommendations"] or "[]"),
         "updated_at": row["updated_at"],
     }
 
 
-def list_students() -> list[dict[str, Any]]:
+def register_student(
+    name: str,
+    email: str,
+    password: str,
+    proficiency: str = "Beginner",
+    teaching_preference: str = "Analogy",
+    available_hours_per_week: float = 6.0,
+    initial_topic: str = "Recursion in Programming",
+) -> dict[str, Any]:
+    """
+    Register a new student with unique auto-generated student ID, salted password hash,
+    and an initial SMART goal in SQLite.
+    """
+    clean_name = (name or "").strip()
+    clean_email = (email or "").strip().lower()
+    if len(clean_name) < 2:
+        raise ValueError("Please enter a valid full name (at least 2 characters).")
+    if not re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", clean_email):
+        raise ValueError("Please enter a valid email address.")
+    if not password or len(password) < 4:
+        raise ValueError("Password must be at least 4 characters.")
+    if proficiency not in ("Beginner", "Intermediate", "Advanced"):
+        proficiency = "Beginner"
+
+    baseline_mastery = {"Beginner": 20, "Intermediate": 45, "Advanced": 70}[proficiency]
+    target_mastery = {"Beginner": 80, "Intermediate": 85, "Advanced": 90}[proficiency]
+    now = datetime.now(timezone.utc).isoformat()
+
     with get_conn() as conn:
-        rows = conn.execute("SELECT * FROM students ORDER BY id").fetchall()
+        dup = conn.execute("SELECT id FROM students WHERE lower(email) = ?", (clean_email,)).fetchone()
+        if dup:
+            raise ValueError(f"An account with email '{clean_email}' already exists.")
+
+        student_id = _generate_unique_student_id(conn, clean_name)
+        topic = (initial_topic or "Recursion in Programming").strip()
+
+        conn.execute(
+            """
+            INSERT INTO students (
+                id, name, email, password_hash, role, proficiency, strengths, weaknesses,
+                teaching_preference, available_hours_per_week,
+                overall_mastery, topic_mastery, identified_gaps,
+                chat_history, recent_feedback, active_topic,
+                custom_topics, topic_roadmaps, recommendations, updated_at
+            ) VALUES (?, ?, ?, ?, 'student', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                student_id,
+                clean_name,
+                clean_email,
+                hash_password(password),
+                proficiency,
+                json.dumps(["Motivated self-directed learner"]),
+                json.dumps([f"Building foundational mastery in {topic}"]),
+                teaching_preference,
+                float(available_hours_per_week),
+                baseline_mastery,
+                json.dumps({topic: baseline_mastery}),
+                json.dumps([f"Baseline assessment pending for {topic}"]),
+                json.dumps([]),
+                json.dumps([
+                    {
+                        "timestamp": now,
+                        "focus": "Account Created",
+                        "trend": "Starting",
+                        "summary": f"Welcome {clean_name}! Profile initialized at {proficiency} level with {teaching_preference} preference.",
+                    }
+                ]),
+                topic,
+                json.dumps([] if topic in ("Recursion in Programming", "Newton's Third Law of Motion", "Photosynthesis & Cellular Respiration", "Supply and Demand in Economics") else [topic]),
+                json.dumps({}),
+                json.dumps([f"Begin with core principles of {topic} using {teaching_preference} explanations."]),
+                now,
+            ),
+        )
+
+        conn.execute(
+            """
+            INSERT INTO smart_goals (
+                student_id, subject, topic, specific_objective,
+                measurable_metric, target_mastery_pct, achievable_scope,
+                relevant_context, target_date, available_hours_per_week,
+                status, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                student_id,
+                "Computer Science" if topic == "Recursion in Programming" else "Personalized Study",
+                topic,
+                f"Develop strong {proficiency}-level mastery of {topic} and apply key concepts accurately.",
+                f"Achieve >= {target_mastery}% on the {topic} mastery assessment.",
+                target_mastery,
+                f"{float(available_hours_per_week)} hrs/week personalized study plan.",
+                f"Registered learner goal tailored to {proficiency} level.",
+                _future_date(14),
+                float(available_hours_per_week),
+                "ACTIVE",
+                now,
+                now,
+            ),
+        )
+
+    return get_student(student_id)
+
+
+def authenticate_user(identifier: str, password: str, required_role: str | None = None) -> tuple[bool, dict[str, Any] | None, str]:
+    """
+    Authenticate a student or teacher by email OR unique ID and password.
+    Returns (success, user_dict_without_hash, message).
+    """
+    ident = (identifier or "").strip().lower()
+    if not ident or not password:
+        return False, None, "Please enter both email/ID and password."
+
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT * FROM students WHERE lower(email) = ? OR lower(id) = ?",
+            (ident, ident),
+        ).fetchone()
+        if not row:
+            return False, None, f"No account found matching '{identifier}'."
+        if required_role and (row["role"] or "student") != required_role:
+            return False, None, f"Account '{row['name']}' does not have '{required_role}' access."
+        if not verify_password(password, row["password_hash"]):
+            return False, None, "Incorrect password. Please try again."
+        user = _deserialize_student(row)
+        return True, user, f"Authenticated as {user['name']} ({user['role']})."
+
+
+def list_students(include_teachers: bool = False) -> list[dict[str, Any]]:
+    with get_conn() as conn:
+        if include_teachers:
+            rows = conn.execute("SELECT * FROM students ORDER BY id").fetchall()
+        else:
+            rows = conn.execute("SELECT * FROM students WHERE role = 'student' ORDER BY id").fetchall()
         return [_deserialize_student(r) for r in rows]
 
 
@@ -373,7 +623,17 @@ def get_student(student_id: str) -> dict[str, Any]:
 
 
 def update_student_fields(student_id: str, **fields: Any) -> dict[str, Any]:
-    json_fields = {"strengths", "weaknesses", "topic_mastery", "identified_gaps", "chat_history", "recent_feedback"}
+    json_fields = {
+        "strengths",
+        "weaknesses",
+        "topic_mastery",
+        "identified_gaps",
+        "chat_history",
+        "recent_feedback",
+        "custom_topics",
+        "topic_roadmaps",
+        "recommendations",
+    }
     updates = []
     params = []
     for k, v in fields.items():
@@ -627,10 +887,6 @@ def list_hitl_items(student_id: str | None = None, status: str | None = None) ->
 
 
 def resolve_hitl_item(item_id: int, decision: str, teacher_comment: str = "") -> dict[str, Any]:
-    """
-    decision: 'APPROVED', 'REJECTED', or 'INTERVENED'
-    Updates linked learning plan or assessment statuses cleanly.
-    """
     now = datetime.now(timezone.utc).isoformat()
     with get_conn() as conn:
         row = conn.execute("SELECT * FROM hitl_queue WHERE id = ?", (item_id,)).fetchone()

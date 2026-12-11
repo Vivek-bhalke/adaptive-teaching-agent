@@ -5,12 +5,12 @@ Connects the active student profile across:
   Assessment Evaluator -> Progress Updater -> HITL Teacher Gate.
 """
 
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Any, TypedDict
 
 from langgraph.graph import END, START, StateGraph
 
-from curriculum_rag import retrieve_curriculum_context
+from curriculum_rag import PREDEFINED_TOPICS, retrieve_curriculum_context
 from database import (
     create_hitl_item,
     get_active_goal,
@@ -26,6 +26,7 @@ from database import (
 from planner import generate_learning_plan, validate_smart_goal
 from teacher_engine import (
     ResponseState,
+    analyze_custom_topic_and_roadmap,
     evaluate_and_respond,
     evaluate_assessment_submission,
 )
@@ -63,6 +64,10 @@ class OrchestrationState(TypedDict, total=False):
     assessment_eval: dict[str, Any]
     assessment_record: dict[str, Any]
     remediation_eval: dict[str, Any]
+
+    # Custom topic setup
+    proficiency: str
+    custom_roadmap: dict[str, Any] | None
 
     # HITL
     hitl_triggered: bool
@@ -124,11 +129,21 @@ def curriculum_rag_node(state: OrchestrationState) -> dict[str, Any]:
         use_embeddings=use_emb,
     )
     chunk_ids = [c["chunk_id"] for c in rag_result["chunks"]]
+    rag_status = f"Retrieved={chunk_ids}" if rag_result.get("rag_available") else "RAG_FALLBACK (no local catalog match)"
     trace = _append_trace(
         state,
-        f"[CurriculumRAG] Mode={rag_result['retrieval_mode']} | Subject={rag_result['mapped_subject']} | Retrieved={chunk_ids}",
+        f"[CurriculumRAG] Mode={rag_result['retrieval_mode']} | Subject={rag_result['mapped_subject']} | {rag_status}",
     )
     return {"rag_result": rag_result, "trace": trace}
+
+
+def _merge_unique(existing: list[str], additions: list[str], limit: int = 6) -> list[str]:
+    merged = list(existing)
+    for item in additions:
+        cleaned = (item or "").strip()
+        if cleaned and cleaned not in merged:
+            merged.append(cleaned)
+    return merged[-limit:]
 
 
 def teaching_agent_node(state: OrchestrationState) -> dict[str, Any]:
@@ -136,7 +151,10 @@ def teaching_agent_node(state: OrchestrationState) -> dict[str, Any]:
     goal = state.get("goal")
     topic = state["topic"]
     style = state["teaching_style"]
-    rag_chunks = state["rag_result"]["chunks"]
+    rag_result = state["rag_result"]
+    rag_chunks = rag_result["chunks"]
+    fallback_notice = rag_result.get("fallback_notice", "")
+    custom_roadmap = student.get("topic_roadmaps", {}).get(topic)
     student_input = state["student_input"]
     history = student.get("chat_history", [])
 
@@ -149,11 +167,14 @@ def teaching_agent_node(state: OrchestrationState) -> dict[str, Any]:
         goal=goal,
         rag_chunks=rag_chunks,
         teacher_directive=state.get("teacher_directive", ""),
+        fallback_notice=fallback_notice,
+        custom_roadmap=custom_roadmap,
     )
 
     # Update isolated student progress & chat history
     topic_mastery = dict(student.get("topic_mastery", {}))
-    current_topic_score = int(topic_mastery.get(topic, student.get("overall_mastery", 30)))
+    default_base = {"Beginner": 25, "Intermediate": 45, "Advanced": 70}.get(student.get("proficiency", "Beginner"), 30)
+    current_topic_score = int(topic_mastery.get(topic, default_base))
     delta_map = {
         ResponseState.CORRECT: 12,
         ResponseState.PARTIALLY_CORRECT: 6,
@@ -164,17 +185,15 @@ def teaching_agent_node(state: OrchestrationState) -> dict[str, Any]:
     topic_mastery[topic] = new_topic_score
     new_overall = int(round(sum(topic_mastery.values()) / max(1, len(topic_mastery))))
 
-    # Merge new knowledge gaps cleanly (keep most recent unique up to 6)
     existing_gaps = list(student.get("identified_gaps", []))
-    if evaluation.state == ResponseState.CORRECT and existing_gaps:
-        # Mark progress by trimming resolved gap when answering accurately
-        updated_gaps = existing_gaps
-    else:
-        updated_gaps = list(existing_gaps)
-    for g in evaluation.new_knowledge_gaps:
-        if g.strip() and g.strip() not in updated_gaps:
-            updated_gaps.append(g.strip())
-    updated_gaps = updated_gaps[-6:]
+    updated_gaps = _merge_unique(existing_gaps, evaluation.new_knowledge_gaps, limit=6)
+    updated_strengths = _merge_unique(student.get("strengths", []), evaluation.strengths_detected, limit=6)
+    updated_weaknesses = _merge_unique(student.get("weaknesses", []), evaluation.weaknesses_detected, limit=6)
+    updated_recs = _merge_unique(
+        student.get("recommendations", []),
+        [evaluation.updated_recommendation] if evaluation.updated_recommendation else [],
+        limit=5,
+    )
 
     updated_history = list(history) + [
         {"role": "user", "content": student_input},
@@ -189,13 +208,21 @@ def teaching_agent_node(state: OrchestrationState) -> dict[str, Any]:
         "summary": evaluation.learning_focused_feedback,
     })
 
+    custom_topics = list(student.get("custom_topics", []))
+    if topic not in PREDEFINED_TOPICS and topic not in custom_topics:
+        custom_topics.append(topic)
+
     updated_student = update_student_fields(
         student["id"],
         teaching_preference=style,
         active_topic=topic,
+        custom_topics=custom_topics,
         topic_mastery=topic_mastery,
         overall_mastery=new_overall,
+        strengths=updated_strengths,
+        weaknesses=updated_weaknesses,
         identified_gaps=updated_gaps,
+        recommendations=updated_recs,
         chat_history=updated_history[-30:],
         recent_feedback=feedback_list[-10:],
     )
@@ -317,7 +344,10 @@ def assessment_and_gap_node(state: OrchestrationState) -> dict[str, Any]:
     student = state["student"]
     goal = state.get("goal")
     topic = state["topic"]
-    rag_chunks = state["rag_result"]["chunks"]
+    rag_result = state["rag_result"]
+    rag_chunks = rag_result["chunks"]
+    fallback_notice = rag_result.get("fallback_notice", "")
+    custom_roadmap = student.get("topic_roadmaps", {}).get(topic)
     questions = state["questions"]
     answers = state["answers"]
 
@@ -328,12 +358,14 @@ def assessment_and_gap_node(state: OrchestrationState) -> dict[str, Any]:
         student=student,
         goal=goal,
         rag_chunks=rag_chunks,
+        fallback_notice=fallback_notice,
+        custom_roadmap=custom_roadmap,
     )
 
     threshold = int(goal["target_mastery_pct"]) if goal else 80
     passed = eval_result.score_pct >= threshold
 
-    # Update ONLY the active student's progress and knowledge gaps
+    # Update ONLY the active student's progress, strengths, weaknesses, gaps & recommendations
     topic_mastery = dict(student.get("topic_mastery", {}))
     topic_mastery[topic] = eval_result.score_pct
     new_overall = int(round(sum(topic_mastery.values()) / max(1, len(topic_mastery))))
@@ -342,6 +374,14 @@ def assessment_and_gap_node(state: OrchestrationState) -> dict[str, Any]:
         new_gaps = []
     else:
         new_gaps = eval_result.knowledge_gaps[:6]
+
+    updated_strengths = _merge_unique(student.get("strengths", []), eval_result.strengths_observed, limit=6)
+    updated_weaknesses = _merge_unique(student.get("weaknesses", []), eval_result.knowledge_gaps, limit=6)
+    updated_recs = _merge_unique(
+        student.get("recommendations", []),
+        [eval_result.updated_recommendation] if eval_result.updated_recommendation else [],
+        limit=5,
+    )
 
     feedback_list = list(student.get("recent_feedback", []))
     feedback_list.append({
@@ -355,7 +395,10 @@ def assessment_and_gap_node(state: OrchestrationState) -> dict[str, Any]:
         student["id"],
         topic_mastery=topic_mastery,
         overall_mastery=new_overall,
+        strengths=updated_strengths,
+        weaknesses=updated_weaknesses,
         identified_gaps=new_gaps,
+        recommendations=updated_recs,
         recent_feedback=feedback_list[-10:],
     )
 
@@ -396,6 +439,8 @@ def assessment_and_gap_node(state: OrchestrationState) -> dict[str, Any]:
         goal=goal,
         rag_chunks=gap_rag["chunks"],
         teacher_directive=state.get("teacher_directive", ""),
+        fallback_notice=gap_rag.get("fallback_notice", ""),
+        custom_roadmap=custom_roadmap,
     )
 
     trace = _append_trace(
@@ -412,21 +457,132 @@ def assessment_and_gap_node(state: OrchestrationState) -> dict[str, Any]:
     }
 
 
+def custom_topic_node(state: OrchestrationState) -> dict[str, Any]:
+    """
+    Handles any custom topic selected/entered by the student:
+    identifies subtopics, builds a proficiency-calibrated roadmap, uses RAG where available
+    (or honest fallback), generates a personalized SMART goal & learning plan,
+    and saves everything to the student's isolated profile.
+    """
+    student = state["student"]
+    proficiency = state.get("proficiency") or student["proficiency"]
+    style = state.get("teaching_style") or student["teaching_preference"]
+    topic = state["topic"].strip()
+
+    if proficiency != student["proficiency"] or style != student["teaching_preference"]:
+        student = update_student_fields(
+            student["id"],
+            proficiency=proficiency,
+            teaching_preference=style,
+        )
+
+    rag_result = state["rag_result"]
+    roadmap_obj = analyze_custom_topic_and_roadmap(topic=topic, student=student, rag_result=rag_result)
+    roadmap_dict = roadmap_obj.model_dump()
+    roadmap_dict["rag_available"] = rag_result.get("rag_available", False)
+    roadmap_dict["fallback_notice"] = rag_result.get("fallback_notice", "")
+
+    # Save custom topic, roadmap, initial topic mastery & initial explanation in student profile
+    custom_topics = list(student.get("custom_topics", []))
+    norm_topic = roadmap_dict["normalized_topic"] or topic
+    if norm_topic not in PREDEFINED_TOPICS and norm_topic not in custom_topics:
+        custom_topics.append(norm_topic)
+
+    roadmaps = dict(student.get("topic_roadmaps", {}))
+    roadmaps[norm_topic] = roadmap_dict
+
+    topic_mastery = dict(student.get("topic_mastery", {}))
+    if norm_topic not in topic_mastery:
+        topic_mastery[norm_topic] = {"Beginner": 20, "Intermediate": 45, "Advanced": 70}.get(proficiency, 25)
+    new_overall = int(round(sum(topic_mastery.values()) / max(1, len(topic_mastery))))
+
+    recs = _merge_unique(
+        student.get("recommendations", []),
+        [f"Follow {norm_topic} roadmap starting with: {roadmap_dict['subtopics'][0]}" if roadmap_dict.get("subtopics") else f"Explore {norm_topic}"],
+        limit=5,
+    )
+
+    rag_badge = (
+        f"Grounded in {len(rag_result['chunks'])} Curriculum RAG document(s)."
+        if rag_result.get("rag_available")
+        else f"Note: {rag_result.get('fallback_notice')}"
+    )
+    opening_msg = (
+        f"🧭 **Custom Topic Activated: {norm_topic}** *({roadmap_dict['subject_domain']} | {proficiency} | {style})*\n"
+        f"*{rag_badge}*\n\n"
+        f"{roadmap_dict['initial_explanation']}"
+    )
+    chat_history = list(student.get("chat_history", [])) + [{"role": "assistant", "content": opening_msg}]
+
+    updated_student = update_student_fields(
+        student["id"],
+        active_topic=norm_topic,
+        custom_topics=custom_topics,
+        topic_roadmaps=roadmaps,
+        topic_mastery=topic_mastery,
+        overall_mastery=new_overall,
+        recommendations=recs,
+        chat_history=chat_history[-30:],
+    )
+
+    # Create personalized SMART goal & learning plan for this custom topic
+    target_date = (date.today() + timedelta(days=14)).isoformat()
+    goal = save_smart_goal(
+        updated_student["id"],
+        {
+            "subject": roadmap_dict["subject_domain"],
+            "topic": norm_topic,
+            "specific_objective": roadmap_dict["recommended_smart_objective"],
+            "measurable_metric": roadmap_dict["recommended_measurable_metric"],
+            "target_mastery_pct": int(roadmap_dict["recommended_target_pct"]),
+            "achievable_scope": f"{updated_student['available_hours_per_week']} hrs/week calibrated for {proficiency} level",
+            "relevant_context": f"Custom learner-selected roadmap covering {len(roadmap_dict['subtopics'])} subtopics.",
+            "target_date": target_date,
+            "available_hours_per_week": updated_student["available_hours_per_week"],
+            "status": "ACTIVE",
+        },
+    )
+    plan_dict = generate_learning_plan(updated_student, goal)
+    plan_record = save_learning_plan(
+        student_id=updated_student["id"],
+        goal_id=goal["id"],
+        plan_dict=plan_dict,
+        status="PENDING_APPROVAL",
+    )
+
+    trace = _append_trace(
+        state,
+        f"[CustomTopicAgent] Topic='{norm_topic}' ({proficiency}) | Subtopics={len(roadmap_dict['subtopics'])} | RAG={rag_result.get('rag_available')} | Plan & SMART Goal saved",
+    )
+    return {
+        "student": updated_student,
+        "topic": norm_topic,
+        "goal": goal,
+        "plan_record": plan_record,
+        "custom_roadmap": roadmap_dict,
+        "trace": trace,
+    }
+
+
 def hitl_gate_node(state: OrchestrationState) -> dict[str, Any]:
     mode = state["mode"]
     student = state["student"]
 
-    if mode == "plan":
-        if not state.get("goal_validation", {}).get("valid", False):
+    if mode in ("plan", "custom_topic"):
+        if mode == "plan" and not state.get("goal_validation", {}).get("valid", False):
             return {"hitl_triggered": False, "hitl_item": None}
 
         plan = state["plan_record"]["plan"]
-        action_type = "GOAL_RECALCULATION_REVIEW" if state.get("recalc_params") else "PLAN_APPROVAL"
-        title = (
-            f"Review Recalculated Plan: {student['name']} ({plan['topic']})"
-            if state.get("recalc_params")
-            else f"Approve New Learning Plan: {student['name']} ({plan['topic']})"
-        )
+        if mode == "custom_topic":
+            action_type = "PLAN_APPROVAL"
+            title = f"Approve Custom Topic Plan: {student['name']} ({plan['topic']})"
+        else:
+            action_type = "GOAL_RECALCULATION_REVIEW" if state.get("recalc_params") else "PLAN_APPROVAL"
+            title = (
+                f"Review Recalculated Plan: {student['name']} ({plan['topic']})"
+                if state.get("recalc_params")
+                else f"Approve New Learning Plan: {student['name']} ({plan['topic']})"
+            )
         details = (
             f"Target: {plan['target_mastery_pct']}% by {plan['target_date']} | "
             f"Budget: {plan['available_hours_per_week']} hrs/wk ({plan['daily_study_hours']} hrs/day) | "
@@ -482,6 +638,8 @@ def _route_after_rag(state: OrchestrationState) -> str:
         return "teaching_agent"
     if mode == "assess":
         return "assessment_and_gap"
+    if mode == "custom_topic":
+        return "custom_topic"
     return "hitl_gate"
 
 
@@ -504,6 +662,7 @@ def build_orchestration_graph():
     graph.add_node("curriculum_rag", curriculum_rag_node)
     graph.add_node("teaching_agent", teaching_agent_node)
     graph.add_node("assessment_and_gap", assessment_and_gap_node)
+    graph.add_node("custom_topic", custom_topic_node)
     graph.add_node("hitl_gate", hitl_gate_node)
 
     graph.add_edge(START, "context_loader")
@@ -523,11 +682,13 @@ def build_orchestration_graph():
         {
             "teaching_agent": "teaching_agent",
             "assessment_and_gap": "assessment_and_gap",
+            "custom_topic": "custom_topic",
             "hitl_gate": "hitl_gate",
         },
     )
     graph.add_edge("teaching_agent", "hitl_gate")
     graph.add_edge("assessment_and_gap", "hitl_gate")
+    graph.add_edge("custom_topic", "hitl_gate")
     graph.add_edge("hitl_gate", END)
 
     return graph.compile()
@@ -583,6 +744,24 @@ def run_assessment_orchestration(
         "topic": topic,
         "questions": questions,
         "answers": answers,
+        "use_embeddings": use_embeddings,
+        "trace": [],
+    })
+
+
+def run_custom_topic_orchestration(
+    student_id: str,
+    custom_topic: str,
+    proficiency: str | None = None,
+    teaching_style: str | None = None,
+    use_embeddings: bool = True,
+) -> OrchestrationState:
+    return ORCHESTRATOR.invoke({
+        "mode": "custom_topic",
+        "student_id": student_id,
+        "topic": custom_topic,
+        "proficiency": proficiency or "",
+        "teaching_style": teaching_style or "",
         "use_embeddings": use_embeddings,
         "trace": [],
     })

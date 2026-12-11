@@ -10,3 +10,5 @@ venv/
 curriculum_vectors.json
 .gradio/
 .DS_Store
+adaptive_teaching_agent_qr*.png
+adaptive_teaching_agent_qr*.pdf

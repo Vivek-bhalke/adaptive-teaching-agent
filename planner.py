@@ -102,7 +102,11 @@ def generate_learning_plan(
     hours_per_session = round(hours_per_week / sessions_per_week, 2)
 
     topic = goal["topic"]
-    subject = goal.get("subject") or SUBJECT_TOPIC_MAP.get(topic, "General")
+    custom_roadmap = student.get("topic_roadmaps", {}).get(topic)
+    subject = goal.get("subject") or SUBJECT_TOPIC_MAP.get(
+        topic,
+        custom_roadmap.get("subject_domain", "Personalized Study") if custom_roadmap else "Personalized Study",
+    )
     current_mastery = int(student.get("topic_mastery", {}).get(topic, student.get("overall_mastery", 30)))
     target_mastery = int(goal["target_mastery_pct"])
     mastery_gap = max(0, target_mastery - current_mastery)
@@ -118,7 +122,7 @@ def generate_learning_plan(
     else:
         pacing_status = "Balanced & Sustainable"
 
-    curriculum_map = get_curriculum_map(subject=subject, topic=topic)
+    curriculum_map = get_curriculum_map(subject=subject, topic=topic, custom_roadmap=custom_roadmap)
     objectives = []
     for unit in curriculum_map["mapped_units"]:
         for obj in unit["objectives"]:

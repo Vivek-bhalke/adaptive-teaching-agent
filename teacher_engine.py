@@ -97,6 +97,15 @@ class PedagogicalEvaluation(BaseModel):
     new_knowledge_gaps: list[str] = Field(
         description="0 to 2 concise knowledge gap phrases to track in the student's profile"
     )
+    strengths_detected: list[str] = Field(
+        description="0 to 2 strengths observed in the student's response"
+    )
+    weaknesses_detected: list[str] = Field(
+        description="0 to 2 weaknesses or areas needing reinforcement"
+    )
+    updated_recommendation: str = Field(
+        description="Actionable next-step learning recommendation adapted to student performance"
+    )
     strategy_name: str = Field(
         description="Pedagogical strategy selected based on student comprehension state"
     )
@@ -158,6 +167,25 @@ class AssessmentEvaluationResult(BaseModel):
     intervention_reason: str = Field(
         description="If requires_teacher_intervention is True, concise reason for the human teacher"
     )
+    updated_recommendation: str = Field(
+        description="Specific next-step learning recommendation based on this assessment outcome"
+    )
+
+
+class CustomTopicRoadmap(BaseModel):
+    normalized_topic: str = Field(description="Clean, formal title of the custom topic")
+    subject_domain: str = Field(description="Academic discipline/subject area, e.g. Machine Learning, Physics, Finance")
+    proficiency: str = Field(description="Calibrated learning level: Beginner, Intermediate, or Advanced")
+    core_summary: str = Field(description="2-3 sentence overview of why this topic matters and its core idea")
+    subtopics: list[str] = Field(description="4 to 5 progressive subtopics ordered from fundamentals to mastery")
+    learning_objectives: list[str] = Field(description="Measurable learning objective corresponding to each subtopic")
+    practice_exercises: list[str] = Field(description="2 to 3 concrete hands-on exercises calibrated to the student's learning level")
+    recommended_smart_objective: str = Field(description="Specific SMART goal objective tailored to this topic and level")
+    recommended_measurable_metric: str = Field(description="Measurable assessment criterion for the SMART goal")
+    recommended_target_pct: int = Field(description="Target mastery percentage (80 for Beginner, 85 for Intermediate, 90 for Advanced)")
+    initial_explanation: str = Field(
+        description="An engaging, level-appropriate initial explanation formatted strictly in the student's selected teaching style, ending with a diagnostic question"
+    )
 
 
 PEDAGOGICAL_STATE_RULES = """
@@ -210,16 +238,35 @@ You MUST strictly match the selected style ("{style}") in `teacher_response`:
 """
 
 
-def _format_rag_context(rag_chunks: list[dict[str, Any]] | None) -> str:
-    if not rag_chunks:
-        return "No external curriculum chunks provided."
-    lines = []
-    for idx, ch in enumerate(rag_chunks, 1):
-        lines.append(
-            f"[Chunk {idx} | {ch.get('subject')} > {ch.get('unit')} | {ch.get('learning_objective')}]\n"
-            f"{ch.get('content')}"
+def _format_rag_context(
+    rag_chunks: list[dict[str, Any]] | None,
+    fallback_notice: str = "",
+    custom_roadmap: dict[str, Any] | None = None,
+) -> str:
+    sections: list[str] = []
+    if rag_chunks:
+        lines = []
+        for idx, ch in enumerate(rag_chunks, 1):
+            lines.append(
+                f"[RAG Chunk {idx} | {ch.get('subject')} > {ch.get('unit')} | {ch.get('learning_objective')}]\n"
+                f"{ch.get('content')}"
+            )
+        sections.append("\n\n".join(lines))
+    else:
+        notice = fallback_notice or (
+            "No relevant pre-indexed curriculum chunks matched this topic in the local RAG repository. "
+            "Do NOT claim or fabricate retrieved RAG documents; teach accurately from domain knowledge calibrated to the student's level."
         )
-    return "\n\n".join(lines)
+        sections.append(f"[RAG FALLBACK NOTICE]: {notice}")
+
+    if custom_roadmap:
+        subs = "; ".join(custom_roadmap.get("subtopics", []))
+        objs = "; ".join(custom_roadmap.get("learning_objectives", []))
+        sections.append(
+            f"[ACTIVE TOPIC ROADMAP ({custom_roadmap.get('subject_domain', 'Custom')})]:\n"
+            f"Subtopics: {subs}\nObjectives: {objs}"
+        )
+    return "\n\n".join(sections)
 
 
 def _format_student_context(student: dict[str, Any] | None, goal: dict[str, Any] | None) -> str:
@@ -250,10 +297,12 @@ def evaluate_and_respond(
     goal: dict[str, Any] | None = None,
     rag_chunks: list[dict[str, Any]] | None = None,
     teacher_directive: str = "",
+    fallback_notice: str = "",
+    custom_roadmap: dict[str, Any] | None = None,
 ) -> PedagogicalEvaluation:
     """
     Evaluates a student response using full student context, SMART goal,
-    RAG-retrieved curriculum material, and the student's selected teaching style.
+    RAG-retrieved curriculum material (or honest fallback), and selected teaching style.
     """
     history_formatted = "\n".join(
         [f"- {msg['role'].capitalize()}: {msg['content']}" for msg in conversation_history[-6:]]
@@ -273,8 +322,8 @@ def evaluate_and_respond(
 STUDENT CONTEXT:
 {_format_student_context(student, goal)}
 {directive_block}
-RETRIEVED CURRICULUM & RAG REFERENCE MATERIAL (USE THIS IN YOUR EXPLANATION):
-{_format_rag_context(rag_chunks)}
+CURRICULUM / RAG CONTEXT:
+{_format_rag_context(rag_chunks, fallback_notice=fallback_notice, custom_roadmap=custom_roadmap)}
 
 CURRENT LEARNING TOPIC: {topic}
 ENFORCED TEACHING STYLE: {teaching_style}
@@ -287,11 +336,12 @@ LATEST STUDENT INPUT:
 
 TASK:
 1. Classify the student input into: CORRECT, PARTIALLY_CORRECT, WRONG, or CONFUSED.
-2. Adjust depth to the student's proficiency ({student['proficiency'] if student else 'Beginner'}) and address any identified knowledge gaps.
-3. Explicitly weave the retrieved curriculum content into `teacher_response`.
+2. Adjust depth strictly to the student's proficiency ({student['proficiency'] if student else 'Beginner'}) and address identified knowledge gaps.
+3. If RAG chunks are provided, weave them in and cite the objective in `curriculum_grounded_note`; if in RAG fallback mode, clearly note "Dynamic domain explanation (no matching local RAG document)".
 4. Strictly obey the formatting rules of "{teaching_style}" in `teacher_response`.
-5. Provide growth-focused `learning_focused_feedback` (NO points, NO streaks, NO badges).
-6. Return the structured JSON assessment.
+5. Extract `strengths_detected`, `weaknesses_detected`, and `updated_recommendation` based on performance.
+6. Provide growth-focused `learning_focused_feedback` (NO points, NO streaks, NO badges).
+7. Return the structured JSON assessment.
 """
 
     response = _generate_with_retry(
@@ -315,8 +365,10 @@ def start_topic_session(
     student: dict[str, Any] | None = None,
     goal: dict[str, Any] | None = None,
     rag_chunks: list[dict[str, Any]] | None = None,
+    fallback_notice: str = "",
+    custom_roadmap: dict[str, Any] | None = None,
 ) -> str:
-    """Generates a personalized opening prompt tailored to student persona, RAG material, and teaching style."""
+    """Generates a personalized opening prompt tailored to student persona, RAG/roadmap, and teaching style."""
     prompt = f"""
 You are an adaptive tutor welcoming {student['name'] if student else 'a student'} ({student['proficiency'] if student else 'Beginner'} level).
 Topic: "{topic}".
@@ -325,10 +377,10 @@ Selected Teaching Style: "{teaching_style}".
 Student Context:
 {_format_student_context(student, goal)}
 
-Retrieved Curriculum Material:
-{_format_rag_context(rag_chunks)}
+Curriculum / RAG Context:
+{_format_rag_context(rag_chunks, fallback_notice=fallback_notice, custom_roadmap=custom_roadmap)}
 
-Write a focused 3-4 sentence opening tailored to their proficiency and SMART goal, using the essence of "{teaching_style}" (e.g. a mini ```text diagram for Diagram / Visual, bullet points for Crisp Bullets, a quick challenge first for Practice-First, a metaphor for Analogy, or a concrete example for Examples). End with an engaging diagnostic question. Do NOT use points or streaks.
+Write a focused 3-4 sentence opening tailored strictly to their {student['proficiency'] if student else 'Beginner'} proficiency and SMART goal, using the essence of "{teaching_style}" (e.g. a mini ```text diagram for Diagram / Visual, bullet points for Crisp Bullets, a quick challenge first for Practice-First, a metaphor for Analogy, or a concrete example for Examples). End with an engaging diagnostic question. Do NOT use points or streaks.
 """
     response = _generate_with_retry(
         contents=prompt,
@@ -342,11 +394,13 @@ def demonstrate_all_five_styles(
     student: dict[str, Any] | None = None,
     goal: dict[str, Any] | None = None,
     rag_chunks: list[dict[str, Any]] | None = None,
+    fallback_notice: str = "",
+    custom_roadmap: dict[str, Any] | None = None,
 ) -> StyleComparisonOutput:
     """
     Demonstrate the SAME topic across all 5 teaching styles simultaneously
     (Analogy, Diagram / Visual, Crisp Bullets, Examples, Practice-First)
-    grounded in the student's context and retrieved curriculum RAG chunks.
+    grounded in the student's context and curriculum RAG / roadmap.
     """
     prompt = f"""
 You are demonstrating how an Adaptive Teaching Agent explains the exact same topic in 5 genuinely distinct teaching styles for:
@@ -354,10 +408,10 @@ You are demonstrating how an Adaptive Teaching Agent explains the exact same top
 
 Topic: "{topic}"
 
-Retrieved Curriculum Material to ground every explanation:
-{_format_rag_context(rag_chunks)}
+Curriculum / RAG Context:
+{_format_rag_context(rag_chunks, fallback_notice=fallback_notice, custom_roadmap=custom_roadmap)}
 
-Generate 5 distinctly formatted explanations for "{topic}":
+Generate 5 distinctly formatted explanations for "{topic}" calibrated to {student['proficiency'] if student else 'Beginner'} level:
 1. `analogy`: Vivid everyday physical metaphor + explicit concept mapping.
 2. `diagram_visual`: MUST contain a ```text ... ``` ASCII flowchart/diagram + brief visual walkthrough.
 3. `crisp_bullets`: Ultra-concise bullet points (`- **Term**: ...`) with zero fluff.
@@ -380,17 +434,19 @@ def generate_assessment_questions(
     student: dict[str, Any],
     goal: dict[str, Any] | None,
     rag_chunks: list[dict[str, Any]],
+    fallback_notice: str = "",
+    custom_roadmap: dict[str, Any] | None = None,
 ) -> AssessmentSet:
-    """Generate a 3-question conceptual mastery check aligned to SMART goal & RAG objectives."""
+    """Generate a 3-question conceptual mastery check aligned to SMART goal, RAG, or custom roadmap objectives."""
     prompt = f"""
 Create a concise 3-question conceptual mastery assessment for:
 {_format_student_context(student, goal)}
 
 Topic: "{topic}"
-Curriculum Material & Learning Objectives:
-{_format_rag_context(rag_chunks)}
+Curriculum / RAG Context:
+{_format_rag_context(rag_chunks, fallback_notice=fallback_notice, custom_roadmap=custom_roadmap)}
 
-Design 3 short-answer diagnostic questions (numbered 1, 2, 3) calibrated to {student['proficiency']} proficiency that test the SMART goal's measurable mastery criteria and probe any identified knowledge gaps.
+Design 3 short-answer diagnostic questions (numbered 1, 2, 3) calibrated strictly to {student['proficiency']} proficiency that test the SMART goal's measurable mastery criteria, cover the topic's subtopics, and probe identified knowledge gaps.
 """
     response = _generate_with_retry(
         contents=prompt,
@@ -410,10 +466,12 @@ def evaluate_assessment_submission(
     student: dict[str, Any],
     goal: dict[str, Any] | None,
     rag_chunks: list[dict[str, Any]],
+    fallback_notice: str = "",
+    custom_roadmap: dict[str, Any] | None = None,
 ) -> AssessmentEvaluationResult:
     """
     Evaluate student assessment answers against SMART goal criteria & curriculum objectives.
-    Identifies knowledge gaps, produces learning-focused feedback, and flags HITL review if needed.
+    Identifies knowledge gaps, strengths, learning-focused feedback, updated recommendation, and HITL trigger.
     """
     threshold = int(goal["target_mastery_pct"]) if goal else 80
     prev_mastery = int(student.get("topic_mastery", {}).get(topic, student.get("overall_mastery", 30)))
@@ -436,7 +494,7 @@ Previous Topic Mastery: {prev_mastery}%
 SMART Goal Mastery Threshold: {threshold}%
 
 CURRICULUM REFERENCE:
-{_format_rag_context(rag_chunks)}
+{_format_rag_context(rag_chunks, fallback_notice=fallback_notice, custom_roadmap=custom_roadmap)}
 
 QUESTIONS & STUDENT ANSWERS:
 {chr(10).join(qa_pairs)}
@@ -444,8 +502,8 @@ QUESTIONS & STUDENT ANSWERS:
 INSTRUCTIONS:
 1. Score understanding from 0 to 100 (`score_pct`). Give partial credit for partially accurate reasoning; give low scores (0-40) for blank, off-topic, or fundamentally wrong answers.
 2. Compare against previous mastery ({prev_mastery}%) and threshold ({threshold}%) to classify `understanding_trend`: "Improving", "Consolidating", or "Struggling".
-3. Extract exact `knowledge_gaps` for any missed or weak concepts.
-4. Provide `learning_focused_feedback` focused on conceptual growth and next learning steps (NO points, NO badges, NO streaks). Adapt tone if struggling vs improving.
+3. Extract exact `knowledge_gaps` and `strengths_observed`.
+4. Provide `learning_focused_feedback` focused on conceptual growth and next learning steps (NO points, NO badges, NO streaks) AND provide `updated_recommendation` for what to study next.
 5. Set `requires_teacher_intervention = true` if `score_pct < {max(40, threshold - 20)}` OR if the student appears fundamentally stuck/struggling.
 """
     response = _generate_with_retry(
@@ -457,3 +515,55 @@ INSTRUCTIONS:
         },
     )
     return AssessmentEvaluationResult(**json.loads(response.text))
+
+
+def analyze_custom_topic_and_roadmap(
+    topic: str,
+    student: dict[str, Any],
+    rag_result: dict[str, Any],
+) -> CustomTopicRoadmap:
+    """
+    Analyze any user-entered custom topic, identify subtopics, generate a structured
+    proficiency-calibrated learning roadmap, draft a SMART goal, and craft an initial
+    explanation in the student's preferred teaching style.
+    """
+    proficiency = student.get("proficiency", "Beginner")
+    style = student.get("teaching_preference", "Analogy")
+    rag_chunks = rag_result.get("chunks", [])
+    fallback_notice = rag_result.get("fallback_notice", "")
+
+    prompt = f"""
+{TEACHING_STYLE_RULES.format(style=style)}
+
+You are an expert Curriculum Architect and Adaptive Tutor designing a personalized learning roadmap for ANY custom topic chosen by a student.
+
+STUDENT PROFILE:
+Name: {student['name']}
+Learning Level: {proficiency}
+Preferred Teaching Style: {style}
+Strengths: {', '.join(student.get('strengths', []))}
+Weaknesses: {', '.join(student.get('weaknesses', []))}
+
+CUSTOM TOPIC REQUESTED:
+"{topic}"
+
+CURRICULUM RAG LOOKUP:
+{_format_rag_context(rag_chunks, fallback_notice=fallback_notice)}
+
+INSTRUCTIONS:
+1. Identify the exact subject domain and clean normalized title for "{topic}".
+2. Break "{topic}" into 4 to 5 progressive `subtopics` tailored specifically to a {proficiency} learner (not generic boilerplate!).
+3. Provide matching `learning_objectives` and 2 to 3 concrete `practice_exercises` calibrated to {proficiency} level.
+4. Draft a measurable SMART goal (`recommended_smart_objective`, `recommended_measurable_metric`, `recommended_target_pct` = {"80" if proficiency == "Beginner" else ("85" if proficiency == "Intermediate" else "90")}).
+5. Write `initial_explanation` introducing "{topic}" at the {proficiency} level, strictly following the "{style}" teaching style rules above, and ending with a diagnostic question. Do NOT pretend local RAG chunks existed if RAG fallback notice says none matched.
+"""
+    response = _generate_with_retry(
+        contents=prompt,
+        config={
+            "response_mime_type": "application/json",
+            "response_schema": CustomTopicRoadmap,
+            "temperature": 0.4,
+        },
+    )
+    result = CustomTopicRoadmap(**json.loads(response.text))
+    return result

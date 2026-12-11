@@ -174,16 +174,95 @@ SUBJECT_TOPIC_MAP = {
     "Supply and Demand in Economics": "Economics",
 }
 
+PREDEFINED_TOPICS = list(SUBJECT_TOPIC_MAP.keys())
 
-def get_curriculum_map(subject: str | None = None, topic: str | None = None) -> dict[str, Any]:
-    """Return structured curriculum mapping (Subjects -> Units -> Topics -> Learning Objectives)."""
-    filtered = [
-        c for c in CURRICULUM_CATALOG
-        if (not subject or c["subject"].lower() == subject.lower())
-        and (not topic or c["topic"].lower() == topic.lower())
+TOPIC_SUGGESTIONS_BANK = PREDEFINED_TOPICS + [
+    "Python Functions & Closures",
+    "Binary Search Trees & Traversal",
+    "Dynamic Programming & Memoization",
+    "SQL Joins, Indexes & Query Optimization",
+    "REST APIs & HTTP Authentication",
+    "Machine Learning: Gradient Descent",
+    "Neural Networks & Backpropagation",
+    "Transformer Attention Mechanisms",
+    "Quantum Entanglement & Superposition",
+    "Thermodynamics: Entropy & First Law",
+    "Electromagnetism & Faraday's Law",
+    "Calculus: Derivatives & Chain Rule",
+    "Linear Algebra: Eigenvalues & Matrices",
+    "Probability & Bayes' Theorem",
+    "Organic Chemistry: Functional Groups",
+    "CRISPR Gene Editing & DNA Replication",
+    "Human Cardiovascular System",
+    "Microeconomics: Price Elasticity",
+    "Macroeconomics: Inflation & Monetary Policy",
+    "World History: Industrial Revolution",
+]
+
+
+def suggest_topics(query: str = "", extra_topics: list[str] | None = None, limit: int = 8) -> list[str]:
+    """Return matching topic suggestions as the student types."""
+    q = (query or "").strip().lower()
+    pool: list[str] = []
+    for t in (extra_topics or []) + TOPIC_SUGGESTIONS_BANK:
+        if t and t not in pool:
+            pool.append(t)
+    if not q:
+        return pool[:limit]
+    prefix_matches = [t for t in pool if t.lower().startswith(q)]
+    contains_matches = [t for t in pool if q in t.lower() and t not in prefix_matches]
+    word_matches = [
+        t for t in pool
+        if t not in prefix_matches and t not in contains_matches
+        and any(w in t.lower() for w in q.split() if len(w) >= 2)
     ]
+    results = prefix_matches + contains_matches + word_matches
+    return results[:limit]
+
+
+def get_curriculum_map(
+    subject: str | None = None,
+    topic: str | None = None,
+    custom_roadmap: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Return structured curriculum mapping (Subjects -> Units -> Topics -> Learning Objectives)."""
+    if topic:
+        filtered = [c for c in CURRICULUM_CATALOG if c["topic"].lower() == topic.lower()]
+    elif subject:
+        filtered = [c for c in CURRICULUM_CATALOG if c["subject"].lower() == subject.lower()]
+    else:
+        filtered = list(CURRICULUM_CATALOG)
+
+    if not filtered and custom_roadmap:
+        subtopics = custom_roadmap.get("subtopics", [])
+        objectives = custom_roadmap.get("learning_objectives", [])
+        mapped_objs = []
+        for idx, sub in enumerate(subtopics):
+            obj_text = objectives[idx] if idx < len(objectives) else f"Understand and apply {sub}"
+            mapped_objs.append({
+                "chunk_id": f"custom-{idx+1}",
+                "learning_objective": f"{sub}: {obj_text}",
+                "difficulty": custom_roadmap.get("proficiency", "Adaptive"),
+            })
+        return {
+            "mapped_units": [
+                {
+                    "subject": custom_roadmap.get("subject_domain", subject or "Custom Subject"),
+                    "unit": f"Custom Roadmap: {topic or custom_roadmap.get('normalized_topic', 'Custom Topic')}",
+                    "topic": topic or custom_roadmap.get("normalized_topic", "Custom Topic"),
+                    "objectives": mapped_objs,
+                }
+            ],
+            "total_objectives": len(mapped_objs),
+            "catalog_matched": False,
+        }
+
     if not filtered:
-        filtered = CURRICULUM_CATALOG
+        return {
+            "mapped_units": [],
+            "total_objectives": 0,
+            "catalog_matched": False,
+        }
 
     units: dict[str, dict[str, Any]] = {}
     for item in filtered:
@@ -203,6 +282,7 @@ def get_curriculum_map(subject: str | None = None, topic: str | None = None) -> 
     return {
         "mapped_units": list(units.values()),
         "total_objectives": len(filtered),
+        "catalog_matched": True,
     }
 
 
@@ -311,10 +391,19 @@ def retrieve_curriculum_context(
                 vector_scores = {}
 
     scored_chunks = []
+    topic_lower = (topic or "").strip().lower()
+    topic_tokens = {w for w in re.findall(r"[a-z0-9_]+", topic_lower) if len(w) >= 3}
+
     for c in CURRICULUM_CATALOG:
         lex = _lexical_score(query, c)
         vec = vector_scores.get(c["chunk_id"], 0.0)
-        topic_boost = 0.35 if c["topic"].lower() == topic.lower() else 0.0
+        c_topic_lower = c["topic"].lower()
+        exact_topic_match = (c_topic_lower == topic_lower) or (bool(topic_lower) and topic_lower in c_topic_lower)
+
+        doc_words = set(re.findall(r"[a-z0-9_]+", (c["topic"] + " " + " ".join(c["keywords"]) + " " + c["content"]).lower()))
+        topic_overlap_count = len(topic_tokens & doc_words)
+
+        topic_boost = 0.35 if exact_topic_match else 0.0
         gap_boost = 0.0
         for g in gaps:
             g_words = set(re.findall(r"[a-z0-9_]+", g.lower()))
@@ -322,19 +411,42 @@ def retrieve_curriculum_context(
             if len(g_words & c_words) >= 2:
                 gap_boost += 0.2
 
-        final_score = (0.65 * vec + 0.35 * min(1.0, lex) + topic_boost + gap_boost) if vector_scores else (lex + topic_boost + gap_boost)
-        scored_chunks.append({
-            **c,
-            "similarity_score": round(float(final_score), 4),
-            "vector_score": round(float(vec), 4),
-        })
+        final_score = (
+            (0.65 * vec + 0.35 * min(1.0, lex) + topic_boost + gap_boost)
+            if vector_scores
+            else (lex + topic_boost + gap_boost)
+        )
+
+        # Strict relevance gate so unrelated catalog chunks are NOT falsely returned for custom topics
+        is_relevant = (
+            exact_topic_match
+            or (topic_overlap_count >= 2 and lex >= 0.28)
+            or (bool(vector_scores) and vec >= 0.64 and topic_overlap_count >= 1)
+        )
+
+        if is_relevant:
+            scored_chunks.append({
+                **c,
+                "similarity_score": round(float(final_score), 4),
+                "vector_score": round(float(vec), 4),
+            })
 
     scored_chunks.sort(key=lambda x: x["similarity_score"], reverse=True)
     top_chunks = scored_chunks[:top_k]
 
+    rag_available = len(top_chunks) > 0
+    fallback_notice = ""
+    if not rag_available:
+        fallback_notice = (
+            f"No pre-indexed curriculum documents in the local RAG repository matched '{topic}'. "
+            f"Using dynamic AI domain synthesis calibrated for {proficiency} level instead (honest non-RAG fallback)."
+        )
+
     return {
         "query": query,
-        "retrieval_mode": retrieval_mode,
-        "mapped_subject": SUBJECT_TOPIC_MAP.get(topic, top_chunks[0]["subject"] if top_chunks else "General"),
+        "retrieval_mode": retrieval_mode if rag_available else f"{retrieval_mode} (no catalog match -> fallback)",
+        "rag_available": rag_available,
+        "fallback_notice": fallback_notice,
+        "mapped_subject": SUBJECT_TOPIC_MAP.get(topic, top_chunks[0]["subject"] if top_chunks else "Custom Domain"),
         "chunks": top_chunks,
     }
